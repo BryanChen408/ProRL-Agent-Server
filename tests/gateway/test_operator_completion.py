@@ -95,6 +95,19 @@ def test_expanded_command_recognition_is_shared_with_completion_and_budget():
             assert state(history(*outputs, command=command)) == state(history(*outputs)), command
 
 
+def test_source_env_prefix_preserves_completion_evidence():
+    command = (
+        "source /usr/local/Ascend/ascend-toolkit/set_env.sh\n"
+        "export ASCEND_HOME_PATH=/usr/local/Ascend/cann\n"
+        "export SOC_VERSION=ascend910b1\n"
+        "export ASCENDC_SOC_VERSION=$SOC_VERSION\n" + COMMAND
+    )
+    for outputs in ((FAIL,), (PASS.format(.72), FAIL), (PASS.format(1.2),), (None,)):
+        assert state(history(*outputs, command=command)) == state(history(*outputs))
+    invalid = "source /tmp/not-the-standard-env.sh\n" + COMMAND
+    assert not state(history(PASS.format(1.2), command=invalid))["stop_allowed"]
+
+
 def test_completion_resolves_script_against_last_cd():
     absolute = COMMAND.replace("tools/", "/work/tools/")
     for command in (

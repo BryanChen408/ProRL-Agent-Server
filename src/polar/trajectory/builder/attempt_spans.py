@@ -242,6 +242,11 @@ def _expanded_pipeline_invocation(command: str) -> bool:
                     return False
         else:
             argv = list(words)
+            if argv[0] == "source":
+                if len(argv) != 2 or not re.fullmatch(r"/[A-Za-z0-9_./+-]+set_env\.sh", argv[1]):
+                    return False
+                continue
+            argv = list(words)
             assignments = []
             if argv[0] == "export":
                 argv.pop(0)
@@ -254,7 +259,7 @@ def _expanded_pipeline_invocation(command: str) -> bool:
                 safe = re.fullmatch(_SAFE_ENV_ASSIGNMENT, assignment) is not None
                 if name in {"SOC_VERSION", "ASCENDC_SOC_VERSION"}:
                     # Self-reference/default expansion, never arbitrary shell code.
-                    safe = safe or re.fullmatch(
+                    safe = safe or value in {"$SOC_VERSION", "$ASCENDC_SOC_VERSION"} or re.fullmatch(
                         rf"\${name}|\$\{{{name}(?::-[A-Za-z0-9_]+)?\}}", value
                     ) is not None
                 if name in {"ASCEND_DEVKIT_DIR", "ASC_DEVKIT_DIR"}:

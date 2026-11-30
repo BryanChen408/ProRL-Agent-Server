@@ -332,12 +332,17 @@ class NpuRecovery:
                     checks.append({"card": card, "ok": ok, "return_code": check.return_code})
                 except Exception as exc:
                     checks.append({"card": card, "ok": False, "reason": str(exc)})
-            await runtime.stop()
+            cleanup_error = None
+            try:
+                await runtime.stop()
+            except Exception as exc:
+                cleanup_error = str(exc)
+                LOG.exception("Maintenance container cleanup is pending")
             runtime = None
             available = []
             for check in checks:
                 card = check["card"]
-                can_clear = check["ok"] and (reply["success"] or card in created)
+                can_clear = check["ok"]
                 marker = self._marker(card)
                 if can_clear and (not marker.exists() or self._remove_unchanged(marker, markers[card])):
                     available.append(card)
@@ -346,7 +351,8 @@ class NpuRecovery:
                     data["last_recovery"] = {"job_id": state["job_id"], **check, "reset_success": reply["success"]}
                     write_json(marker, data)
             self._save(state, "complete", checks=checks, available_cards=available,
-                       resume_allowed=bool(available), reset_result=reply)
+                       resume_allowed=bool(available), reset_result=reply,
+                       cleanup_error=cleanup_error)
         except BaseException as exc:
             if not reset_pending and not reset_finished:
                 for card in created:

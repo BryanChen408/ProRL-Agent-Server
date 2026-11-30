@@ -108,14 +108,34 @@ def test_recovery_is_singleton_and_idempotent_with_live_monitor(setup):
         lease.release()
 
 
-def test_failed_card_remains_isolated_but_healthy_cards_resume(setup):
+@pytest.mark.parametrize("reset_success", [True, False])
+def test_failed_card_remains_isolated_but_healthy_cards_resume(setup, reset_success):
     service, runtime = setup
     runtime.bad = {6}
+    runtime.reply["success"] = reset_success
     asyncio.run(_complete(service))
     assert service._marker(6).exists()
     assert not service._marker(4).exists()
     assert service.snapshot()["available_cards"] == [c for c in range(16) if c != 6]
     assert service.resume_error() is None
+
+
+def test_cleanup_failure_does_not_block_verified_cards(setup):
+    service, runtime = setup
+    runtime.reply["success"] = False
+
+    async def fail_stop():
+        runtime.stopped = True
+        raise RuntimeError("docker rm failed")
+
+    runtime.stop = fail_stop
+    asyncio.run(_complete(service))
+    snapshot = service.snapshot()
+    assert snapshot["state"] == "complete"
+    assert snapshot["available_cards"] == list(range(16))
+    assert "docker rm failed" in snapshot["cleanup_error"]
+    assert service.resume_error() is None
+    assert not list(service.locks.glob("*.quarantine.json"))
 
 
 async def _complete(service):
