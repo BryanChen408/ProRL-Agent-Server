@@ -1355,18 +1355,26 @@ class GatewayNodeManager:
         await self._run_postrun_steps(managed)
         managed.postrun_steps = []
 
-        try:
-            await live_runtime.stop()
-        except Exception as exc:  # noqa: BLE001
-            return trajectory.model_copy(
-                update={
-                    "status": "ERROR",
-                    "error": (
-                        "lazy refresh_runtime could not stop agent runtime before "
-                        f"starting evaluator runtime: {exc}"
-                    ),
-                }
-            )
+        max_stop_attempts = 1 + self._judge_infra_retries(evaluator_spec)
+        for attempt in range(1, max_stop_attempts + 1):
+            try:
+                await live_runtime.stop()
+                break
+            except Exception as exc:  # noqa: BLE001
+                if attempt >= max_stop_attempts:
+                    return trajectory.model_copy(
+                        update={
+                            "status": "ERROR",
+                            "error": (
+                                "lazy refresh_runtime could not stop agent runtime before "
+                                f"starting evaluator runtime: {exc}"
+                            ),
+                        }
+                    )
+                logger.warning(
+                    "agent runtime stop failed for session %s (attempt %d/%d): %s; retrying",
+                    request.session_id, attempt, max_stop_attempts, exc,
+                )
         managed.runtime = None
 
         strategy_spec = StrategySpec(

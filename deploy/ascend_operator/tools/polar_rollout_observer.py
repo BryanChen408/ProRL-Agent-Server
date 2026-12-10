@@ -17,6 +17,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -573,19 +574,26 @@ class ObserverStore:
         return [item for item in records if isinstance(item, dict)]
 
     def session_summary(self) -> dict[str, Any]:
-        health = self.gateway_health()
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            health_future = pool.submit(self.gateway_health)
+            sessions_future = pool.submit(self.gateway_sessions)
+            metrics_future = pool.submit(self.gateway_completion_metrics)
+            device_future = pool.submit(self.device_map)
+            timeout_future = pool.submit(self.gateway_timeout_map)
+            health = health_future.result()
+            gateway_sessions = sessions_future.result()
+            metrics_by_id = metrics_future.result()
+            device_map = device_future.result()
+            timeout_by_id = timeout_future.result()
         active_by_id: dict[str, dict[str, Any]] = {}
         if isinstance(health.get("active_sessions"), list):
             for item in health["active_sessions"]:
                 if isinstance(item, dict) and item.get("session_id"):
                     active_by_id[str(item["session_id"])] = item
-        for item in self.gateway_sessions():
+        for item in gateway_sessions:
             if item.get("session_id"):
                 active_by_id.setdefault(str(item["session_id"]), {}).update(item)
 
-        metrics_by_id = self.gateway_completion_metrics()
-        device_map = self.device_map()
-        timeout_by_id = self.gateway_timeout_map()
         sessions: list[dict[str, Any]] = []
         seen_session_ids: set[str] = set()
         recent_since = _now() - RECENT_STATE_HOURS * 3600
@@ -593,21 +601,22 @@ class ObserverStore:
             seen_session_ids.add(session.session_id)
             files = self.completion_files(session)
             latest_file = files[-1] if files else None
-            latest_data = self.load_json(latest_file) if latest_file else None
             stat = latest_file.stat() if latest_file else None
             active = active_by_id.get(session.session_id, {})
             result = self.session_result_shallow(session)
             timeout_info = timeout_by_id.get(session.session_id, {})
             latest_mtime = stat.st_mtime if stat else _latest_activity_mtime(active)
             live_metrics = metrics_by_id.get(session.session_id, {})
-            summary = self.aggregate_completion_summary(files[-2:]) if files else analyze_session_messages({})
+            # The state endpoint must stay lightweight: full completion JSON and
+            # quality analysis are loaded on demand by get_session(), not per session here.
+            summary = analyze_session_messages({})
             cannbot_artifacts = self.cannbot_artifacts(session)
             cannbot_artifact_counts = self.cannbot_artifact_counts(cannbot_artifacts)
-            # Cheap O(1): only the already-loaded latest completion's finish_reason.
-            # (Scanning ALL completion files per /api/state killed the observer at
-            # scale — 15k+ large JSONs reloaded every request.) This counts sessions
-            # whose latest turn ended in abort, which is the common abort case.
-            abort_traces = 1 if _response_finish_reason(latest_data or {}) == "abort" else 0
+            latest_finish_reason = (
+                _extract_shallow_json_value(_read_text(latest_file, limit=65_536), "finish_reason")
+                if latest_file else None
+            )
+            abort_traces = 1 if latest_finish_reason == "abort" else 0
             status = self.classify_session_status(
                 active.get("status"),
                 has_files=bool(files),
@@ -642,8 +651,8 @@ class ObserverStore:
                     "latest_mtime": latest_mtime,
                     "latest_time": _format_time(latest_mtime),
                     "latest_size": stat.st_size if stat else 0,
-                    "model_requested": active.get("model_requested") or (latest_data or {}).get("model_requested") or (result or {}).get("model_requested"),
-                    "model_used": active.get("model_used") or (latest_data or {}).get("model_used") or (result or {}).get("model_used"),
+                    "model_requested": active.get("model_requested") or (result or {}).get("model_requested"),
+                    "model_used": active.get("model_used") or (result or {}).get("model_used"),
                     "completion_metrics": completion_metrics,
                     "result_status": (result or {}).get("status"),
                     "result_error": (result or {}).get("error"),
@@ -652,6 +661,7 @@ class ObserverStore:
                     "timeout_last_line": timeout_info.get("last_line"),
                     "runtime_card": device_map.get(session.session_id, {}).get("runtime_card"),
                     "eval_card": device_map.get(session.session_id, {}).get("eval_card"),
+                    "quality_deferred": True,
                     "quality": {
                         "tool_counts": summary["tool_counts"],
                         "pipeline_runs": summary["pipeline_runs"],
@@ -718,6 +728,7 @@ class ObserverStore:
                     "timeout_last_line": timeout_info.get("last_line"),
                     "runtime_card": device_map.get(session_id, {}).get("runtime_card"),
                     "eval_card": device_map.get(session_id, {}).get("eval_card"),
+                    "quality_deferred": True,
                     "quality": {
                         "tool_counts": summary["tool_counts"],
                         "pipeline_runs": summary["pipeline_runs"],
@@ -2401,6 +2412,7 @@ HTML_PAGE = r"""<!doctype html>
         const cm = s.completion_metrics || {};
         const artifacts = s.quality?.cannbot_artifacts || {};
         const timeoutCount = Number(s.timeout_count || 0);
+        const qualityValue = value => s.quality_deferred ? '详情' : esc(value);
         const timeoutBadge = timeoutCount ? `<span class="badge red">timeouts ${esc(timeoutCount)}${s.timeout_last_time ? ' · ' + esc(s.timeout_last_time) : ''}</span>` : '';
         const abnormalReasons = s.quality?.abnormal_reasons || [];
         const abnormalBadge = s.quality?.abnormal_termination ? `<span class="badge red">abnormal ${esc(abnormalReasons.join(', ') || 'yes')}</span>` : '';
@@ -2412,16 +2424,16 @@ HTML_PAGE = r"""<!doctype html>
           <div class="row small"><span>runtime ${esc(s.runtime_card ?? '-')} · eval ${esc(s.eval_card ?? '-')}</span><span>${esc(s.latest_time || '')}</span></div>
           <div style="margin-top:6px; display:flex; gap:5px; flex-wrap:wrap">
 	            <span class="badge blue">run ${esc(s.run_id || 'legacy')}</span>
-	            <span class="badge blue">pipeline ${esc(s.quality?.pipeline_runs || 0)}</span>
-	            <span class="badge ${workflowViolation ? 'red':(writesBeforePipeline > 1 ? 'amber':'')}">writes ${esc(submissionWrites)}</span>
-	            <span class="badge ${docDrift ? 'amber':''}">doc drift ${esc(docDrift)}</span>
-	            <span class="badge ${precision.pass ? 'green':(precision.fail ? 'amber':'')}">precision ${esc(precision.pass || 0)}/${esc(precision.attempts || 0)}</span>
-            <span class="badge ${profiling.pass ? 'green':(profiling.fail ? 'amber':'')}">profile ${esc(profiling.pass || 0)}/${esc(profiling.attempts || 0)}</span>
+	            <span class="badge blue">pipeline ${qualityValue(s.quality?.pipeline_runs || 0)}</span>
+	            <span class="badge ${workflowViolation ? 'red':(writesBeforePipeline > 1 ? 'amber':'')}">writes ${qualityValue(submissionWrites)}</span>
+	            <span class="badge ${docDrift ? 'amber':''}">doc drift ${qualityValue(docDrift)}</span>
+	            <span class="badge ${precision.pass ? 'green':(precision.fail ? 'amber':'')}">precision ${qualityValue(precision.pass || 0)}/${qualityValue(precision.attempts || 0)}</span>
+            <span class="badge ${profiling.pass ? 'green':(profiling.fail ? 'amber':'')}">profile ${qualityValue(profiling.pass || 0)}/${qualityValue(profiling.attempts || 0)}</span>
             <span class="badge ${artifacts.verify_result ? 'green':''}">verify json ${esc(artifacts.verify_result || 0)}</span>
             <span class="badge ${artifacts.perf_result ? 'green':''}">perf json ${esc(artifacts.perf_result || 0)}</span>
-            <span class="badge ${val.verify_fail ? 'amber':''}">verify ${esc(val.verify_fail || 0)}</span>
-            <span class="badge ${forbidden ? 'red':''}">forbidden writes ${esc(forbidden)}</span>
-            <span class="badge ${readonlyMut ? 'red':''}">readonly mutations ${esc(readonlyMut)}</span>
+            <span class="badge ${val.verify_fail ? 'amber':''}">verify ${qualityValue(val.verify_fail || 0)}</span>
+            <span class="badge ${forbidden ? 'red':''}">forbidden writes ${qualityValue(forbidden)}</span>
+            <span class="badge ${readonlyMut ? 'red':''}">readonly mutations ${qualityValue(readonlyMut)}</span>
             ${abnormalBadge}
             ${timeoutBadge}
           </div>

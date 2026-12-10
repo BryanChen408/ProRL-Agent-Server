@@ -549,7 +549,7 @@ def test_non_lazy_fresh_judge_receives_pipeline_lease_env(tmp_path: Path) -> Non
     assert judge_calls[0]["env"] == PIPELINE_ENV
 
 
-def test_lazy_eval_stops_agent_before_starting_judge_and_uploads_submission(
+def test_lazy_eval_retries_agent_stop_before_starting_judge_and_uploads_submission(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
@@ -576,6 +576,15 @@ def test_lazy_eval_stops_agent_before_starting_judge_and_uploads_submission(
     monkeypatch.setattr("polar.gateway.node.create_runtime", lambda *args: judge)
     managed = _managed(request, agent, tmp_path)
     managed.postrun_steps = [ExecInput(command="postrun-cleanup")]
+    agent_stop = agent.stop
+
+    async def flaky_stop() -> None:
+        if agent.stop_count == 0:
+            agent.stop_count = 1
+            raise TypeError("argument of type 'NoneType' is not iterable")
+        await agent_stop()
+
+    agent.stop = flaky_stop
     trajectory = Trajectory(status="COMPLETED", traces=[])
     agent_result = AgentRunResult(status="completed", return_code=0)
 
@@ -594,7 +603,7 @@ def test_lazy_eval_stops_agent_before_starting_judge_and_uploads_submission(
     assert f"judge.upload:{WORKDIR}/{SUB}" in events
     assert f"judge.exec:{request.evaluator.config['judge_command']}" in events
     assert "judge.stop" in events
-    assert agent.stop_count == 1
+    assert agent.stop_count == 2
     assert judge.stop_count == 1
     assert managed.runtime is None
     assert managed.postrun_steps == []

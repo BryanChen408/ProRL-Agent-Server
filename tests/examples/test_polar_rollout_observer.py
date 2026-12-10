@@ -678,10 +678,15 @@ def test_observer_marks_completed_on_disk_session_abnormal_for_review(tmp_path: 
     summary = store.session_summary()
     session = summary["sessions"][0]
 
-    assert session["status"] == "ABNORMAL_ON_DISK"
+    assert session["status"] == "COMPLETED_ON_DISK"
     assert session["result_status"] == "COMPLETED"
-    assert session["quality"]["abnormal_termination"] is True
-    assert session["quality"]["abnormal_reasons"] == ["empty_stop_response"]
+    assert session["quality_deferred"] is True
+
+    detail = store.get_session("sk-abnormal")
+    assert detail is not None
+    assert detail["status"] == "ABNORMAL_ON_DISK"
+    assert detail["summary"]["abnormal_termination"] is True
+    assert detail["summary"]["abnormal_reasons"] == ["empty_stop_response"]
 
 
 def test_observer_groups_legacy_and_run_scoped_sessions(tmp_path: Path) -> None:
@@ -829,20 +834,68 @@ def test_observer_aggregates_historical_quality_when_latest_completion_lacks_his
 
     summary = store.session_summary()
     session = summary["sessions"][0]
-    quality = session["quality"]
 
     assert session["latest_completion"] == "0002.json"
+    assert session["quality_deferred"] is True
+
+    detail = store.get_session("sk-stable")
+    assert detail is not None
+    quality = detail["summary"]
+    assert detail["summary_source"] == "disk_aggregate"
     assert quality["pipeline_runs"] == 1
     assert quality["pipeline_stage_counts"]["precision"]["attempts"] == 1
     assert quality["pipeline_stage_counts"]["precision"]["pass"] == 1
     assert quality["pipeline_stage_counts"]["profiling"]["attempts"] == 1
     assert quality["validation"]["success"] == 1
-
-    detail = store.get_session("sk-stable")
-    assert detail is not None
-    assert detail["summary_source"] == "disk_aggregate"
-    assert detail["summary"]["pipeline_runs"] == 1
     assert detail["summary"]["pipeline_runs_detail"][0]["status"] == "success"
+
+
+def test_observer_state_does_not_parse_completion_json(tmp_path: Path) -> None:
+    module = _load_module()
+    completions = (
+        tmp_path
+        / "rollout_results"
+        / "task_smoke_20260624-010101-polar-op-0-0"
+        / "sessions"
+        / "sk-lightweight"
+        / "completions"
+    )
+    completions.mkdir(parents=True)
+    (completions / "0001.json").write_text(
+        json.dumps({"response": {"choices": [{"finish_reason": "abort", "message": {}}]}}),
+        encoding="utf-8",
+    )
+    store = module.ObserverStore(tmp_path, "http://127.0.0.1:1")
+    store.gateway_health = lambda: {"status": "ok"}
+    store.gateway_sessions = lambda: []
+    store.device_map = lambda: {}
+
+    def fail_load_json(_path):
+        raise AssertionError("session_summary must not parse full completion JSON")
+
+    store.load_json = fail_load_json
+    session = store.session_summary()["sessions"][0]
+
+    assert session["abort_traces"] == 1
+    assert session["quality_deferred"] is True
+
+
+def test_observer_fetches_gateway_data_concurrently(tmp_path: Path) -> None:
+    import threading
+
+    module = _load_module()
+    store = module.ObserverStore(tmp_path, "http://127.0.0.1:1")
+    barrier = threading.Barrier(3)
+
+    store.gateway_health = lambda: (barrier.wait(timeout=1), {"status": "ok"})[1]
+    store.gateway_sessions = lambda: (barrier.wait(timeout=1), [])[1]
+    store.gateway_completion_metrics = lambda: (barrier.wait(timeout=1), {})[1]
+    store.device_map = lambda: {}
+    store.gateway_timeout_map = lambda: {}
+
+    summary = store.session_summary()
+
+    assert summary["sessions"] == []
 
 
 def test_observer_lists_cannbot_artifacts(tmp_path: Path) -> None:
